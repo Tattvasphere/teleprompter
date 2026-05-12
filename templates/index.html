@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Teleprompter - Scripts</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Voice Teleprompter</h1>
+            <a href="/new" class="btn btn-primary">+ New Script</a>
+        </header>
+
+        <div id="scripts-list">
+            <p class="loading">Loading scripts...</p>
+        </div>
+    </div>
+
+    <script>
+        async function loadScripts() {
+            const res = await fetch('/api/scripts');
+            const scripts = await res.json();
+            const list = document.getElementById('scripts-list');
+
+            if (scripts.length === 0) {
+                list.innerHTML = `<div class="empty-state">
+                    <p>No scripts yet.</p>
+                    <a href="/new" class="btn btn-primary">Create your first script</a>
+                </div>`;
+                return;
+            }
+
+            list.innerHTML = scripts.map(s => `
+                <div class="script-card">
+                    <div class="script-info">
+                        <h3>${escapeHtml(s.title)}</h3>
+                        <p class="script-preview">${escapeHtml(s.content.slice(0, 120))}${s.content.length > 120 ? '...' : ''}</p>
+                        <span class="word-count">${s.words.length} words</span>
+                    </div>
+                    <div class="script-actions">
+                        <a href="/teleprompter/${s._id}" class="btn btn-start">Start</a>
+                        <button class="btn btn-danger" onclick="deleteScript('${s._id}')">Delete</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        async function deleteScript(id) {
+            if (!confirm('Delete this script?')) return;
+            await fetch(`/api/scripts/${id}`, { method: 'DELETE' });
+            loadScripts();
+        }
+
+        loadScripts();
+    </script>
+</body>
+</html>

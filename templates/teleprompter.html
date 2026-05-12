@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Teleprompter</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="teleprompter-body">
+    <div id="teleprompter">
+        <div id="progress-container">
+            <div id="progress-bar"><div id="progress-fill"></div></div>
+        </div>
+
+        <div id="word-counter">Word 0 / 0</div>
+
+        <div id="display-area">
+            <div id="scroll-content">
+                <!-- Words will be injected here -->
+            </div>
+            <div id="heard-text"></div>
+        </div>
+
+        <div id="controls">
+            <div id="status">
+                <span id="status-indicator"></span>
+                <span id="status-text">Initializing...</span>
+                <button id="voice-toggle-btn" class="btn btn-toggle on" onclick="toggleVoice()">
+                    <span id="voice-icon">🎤</span>
+                    <span id="voice-status">Voice ON</span>
+                </button>
+            </div>
+            <div id="key-hints">
+                <span><kbd>Space</kbd> Next</span>
+                <span><kbd>Backspace</kbd> Back</span>
+                <span><kbd>R</kbd> Restart</span>
+            </div>
+        </div>
+
+        <div class="mobile-controls">
+            <button class="btn btn-secondary" onclick="prevWord()">Back</button>
+            <button class="btn btn-secondary" onclick="restart()">Restart</button>
+            <button class="btn btn-primary" onclick="advanceWord()">Next Word</button>
+        </div>
+
+        <div id="end-screen" class="hidden">
+            <h2>Script Complete!</h2>
+            <a href="/" class="btn btn-primary">Back to Scripts</a>
+            <button class="btn btn-secondary" onclick="restart()">Restart</button>
+        </div>
+    </div>
+
+    <script>
+        const scriptId = '{{ script_id }}';
+        let words = [];
+        let currentIndex = 0;
+        let recognition = null;
+        let debounceTimer = null;
+        let isRunning = false;
+        let isVoiceEnabled = true;
+
+        const scrollContentEl = document.getElementById('scroll-content');
+        const heardTextEl = document.getElementById('heard-text');
+        const wordCounterEl = document.getElementById('word-counter');
+        const progressFillEl = document.getElementById('progress-fill');
+        const statusTextEl = document.getElementById('status-text');
+        const statusIndicatorEl = document.getElementById('status-indicator');
+        const endScreenEl = document.getElementById('end-screen');
+        const displayArea = document.getElementById('display-area');
+
+        function cleanWord(w) {
+            return w.toLowerCase().replace(/[^a-z0-9']/g, '').trim();
+        }
+
+        function levenshtein(a, b) {
+            const matrix = [];
+            for (let i = 0; i <= b.length; i++) matrix[i] = [i];
+            for (let j = 0; j <= a.length; j++) matrix[0][j] = j;
+            for (let i = 1; i <= b.length; i++) {
+                for (let j = 1; j <= a.length; j++) {
+                    if (b.charAt(i - 1) === a.charAt(j - 1)) {
+                        matrix[i][j] = matrix[i - 1][j - 1];
+                    } else {
+                        matrix[i][j] = Math.min(matrix[i - 1][j - 1] + 1, matrix[i][j - 1] + 1, matrix[i - 1][j] + 1);
+                    }
+                }
+            }
+            return matrix[b.length][a.length];
+        }
+
+        function wordsMatch(spoken, target) {
+            const s = cleanWord(spoken);
+            const t = cleanWord(target);
+            if (!s || !t) return false;
+            if (s === t) return true;
+            
+            // Fuzzy match using Levenshtein distance
+            const distance = levenshtein(s, t);
+            const maxAllowedDistance = Math.floor(t.length * 0.3) + 1; // 30% error margin
+            if (distance <= maxAllowedDistance) return true;
+            
+            if (s.includes(t)) return true;
+            if (t.includes(s) && s.length > 1) return true;
+            return false;
+        }
+
+        async function loadScript() {
+            const res = await fetch(`/api/scripts/${scriptId}`);
+            if (!res.ok) {
+                scrollContentEl.textContent = 'Script not found';
+                return;
+            }
+            const script = await res.json();
+            words = script.words;
+            currentIndex = 0;
+            renderWords();
+            updateDisplay();
+            initSpeech();
+        }
+
+        function initSpeech() {
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            
+            if (window.isSecureContext === false && location.hostname !== 'localhost') {
+                setStatus('error', 'Microphone requires HTTPS on mobile. Use localhost or enable HTTPS.');
+                return;
+            }
+
+            if (!SpeechRecognition) {
+                setStatus('error', 'Speech recognition not supported in this browser. Use Chrome or Edge.');
+                return;
+            }
+
+            recognition = new SpeechRecognition();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US';
+
+            recognition.onresult = function (event) {
+                let transcript = '';
+                let isFinal = false;
+
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    transcript += event.results[i][0].transcript;
+                    if (event.results[i].isFinal) isFinal = true;
+                }
+
+                const cleanedTranscript = transcript.trim();
+                if (!cleanedTranscript) return;
+
+                heardTextEl.textContent = (isFinal ? 'Said: ' : 'Heard: ') + cleanedTranscript;
+                heardTextEl.className = isFinal ? 'matched' : 'interim';
+
+                // Greedy matching: check if the spoken words match the current and upcoming words
+                const spokenWords = cleanedTranscript.toLowerCase().split(/\s+/);
+                
+                let matchedInThisResult = 0;
+                let tempIndex = currentIndex;
+
+                for (const spoken of spokenWords) {
+                    if (tempIndex >= words.length) break;
+                    
+                    const target = words[tempIndex];
+                    if (wordsMatch(spoken, target)) {
+                        tempIndex++;
+                        matchedInThisResult++;
+                    }
+                }
+
+                if (matchedInThisResult > 0) {
+                    // Advance by the number of matched words
+                    for (let i = 0; i < matchedInThisResult; i++) {
+                        advanceWord(true); // true means skip debounce
+                    }
+                }
+            };
+
+            recognition.onerror = function (event) {
+                if (event.error === 'no-speech') return;
+                setStatus('error', 'Speech error: ' + event.error);
+                setTimeout(() => startListening(), 1000);
+            };
+
+            recognition.onend = function () {
+                if (isRunning) {
+                    try { recognition.start(); } catch (e) {}
+                }
+            };
+
+            startListening();
+        }
+
+        function toggleVoice() {
+            isVoiceEnabled = !isVoiceEnabled;
+            const btn = document.getElementById('voice-toggle-btn');
+            const statusText = document.getElementById('voice-status');
+            const icon = document.getElementById('voice-icon');
+
+            if (isVoiceEnabled) {
+                btn.className = 'btn btn-toggle on';
+                statusText.textContent = 'Voice ON';
+                icon.textContent = '🎤';
+                startListening();
+            } else {
+                btn.className = 'btn btn-toggle off';
+                statusText.textContent = 'Voice OFF';
+                icon.textContent = '🔇';
+                stopListening();
+            }
+        }
+
+        function startListening() {
+            if (!recognition || !isVoiceEnabled) return;
+            try {
+                recognition.start();
+                isRunning = true;
+                setStatus('listening', 'Listening...');
+            } catch (e) {
+                setStatus('error', 'Microphone error');
+            }
+        }
+
+        function stopListening() {
+            isRunning = false;
+            if (recognition) {
+                try { recognition.stop(); } catch (e) {}
+            }
+        }
+
+        function advanceWord(skipDebounce = false) {
+            if (!skipDebounce && debounceTimer) return;
+            if (!skipDebounce) {
+                debounceTimer = setTimeout(() => { debounceTimer = null; }, 300);
+            }
+
+            if (currentIndex < words.length) {
+                currentIndex++;
+                updateDisplay();
+                if (currentIndex === words.length) {
+                    stopListening();
+                    setTimeout(showEndScreen, 1000);
+                }
+            }
+        }
+
+        function prevWord() {
+            if (currentIndex > 0) {
+                currentIndex--;
+                updateDisplay();
+            }
+        }
+
+        function restart() {
+            console.log('Restarting script...');
+            stopListening();
+            currentIndex = 0;
+            
+            // UI Reset
+            endScreenEl.classList.add('hidden');
+            displayArea.classList.remove('hidden');
+            document.getElementById('controls').classList.remove('hidden');
+            
+            heardTextEl.textContent = '';
+            heardTextEl.className = '';
+            
+            updateDisplay();
+            
+            // Give a short delay before restarting recognition to ensure it stopped
+            setTimeout(() => {
+                if (isVoiceEnabled) startListening();
+            }, 300);
+        }
+
+        function updateDisplay() {
+            if (words.length === 0) return;
+
+            const total = words.length;
+            const idx = Math.min(currentIndex, total - 1);
+
+            wordCounterEl.textContent = `Word ${idx + 1} / ${total}`;
+            const progress = ((idx + 1) / total) * 100;
+            progressFillEl.style.width = progress + '%';
+
+            // Update word classes
+            const wordElements = scrollContentEl.querySelectorAll('.word');
+            wordElements.forEach((el, i) => {
+                el.classList.remove('active', 'past');
+                if (i === currentIndex) el.classList.add('active');
+                else if (i < currentIndex) el.classList.add('past');
+            });
+
+            // Smoothly scroll to center the active word
+            const activeEl = wordElements[currentIndex];
+            if (activeEl) {
+                const containerHeight = displayArea.offsetHeight;
+                const activeTop = activeEl.offsetTop;
+                const activeHeight = activeEl.offsetHeight;
+                
+                // Calculate the offset to center the word
+                let offset = activeTop - (containerHeight / 2) + (activeHeight / 2);
+                
+                // Clamp offset so we don't show empty space at the very beginning
+                if (offset < 0) offset = 0;
+
+                scrollContentEl.style.transform = `translateY(${-offset}px)`;
+            }
+        }
+
+        function renderWords() {
+            scrollContentEl.innerHTML = words.map((w, i) => 
+                `<span id="word-${i}" class="word" onclick="jumpTo(${i})">${w}</span>`
+            ).join(' ');
+        }
+
+        function jumpTo(index) {
+            currentIndex = index;
+            updateDisplay();
+        }
+
+        function showEndScreen() {
+            displayArea.classList.add('hidden');
+            document.getElementById('controls').classList.add('hidden');
+            endScreenEl.classList.remove('hidden');
+        }
+
+        function setStatus(type, text) {
+            statusTextEl.textContent = text;
+            statusIndicatorEl.className = type;
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === ' ' || e.key === 'Spacebar' || e.key === 'Space') {
+                e.preventDefault();
+                if (endScreenEl.classList.contains('hidden')) {
+                    advanceWord();
+                }
+            }
+            if (e.key === 'Backspace') {
+                e.preventDefault();
+                if (endScreenEl.classList.contains('hidden')) {
+                    prevWord();
+                }
+            }
+            if (e.key === 'r' || e.key === 'R') {
+                restart();
+            }
+        });
+
+        displayArea.addEventListener('click', (e) => {
+            // Prevent click if we're on the end screen
+            if (!endScreenEl.classList.contains('hidden')) return;
+            
+            // Advance on tap
+            advanceWord();
+        });
+
+        loadScript();
+    </script>
+</body>
+</html>
